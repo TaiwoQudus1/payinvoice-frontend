@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<!--
+  pay.html
+  A minimal frontend for the PayInvoice contract on Arc Testnet.
+
+  How it works:
+  1. Loads the Viem library from a CDN (no installation needed)
+  2. Connects to MetaMask in your browser
+  3. Reads your USDC balance from Arc Testnet
+  4. Lets you approve USDC spending and call pay() on your contract
+
+  Open this file by double-clicking it - works directly in the browser.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>PayInvoice on Arc</title>
+
+  <!-- Basic styling so it doesn't look like 1995 -->
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 600px;
+      margin: 40px auto;
+      padding: 20px;
+      background: #0f1419;
+      color: #e6e6e6;
+    }
+    h1 { color: #4ade80; margin-bottom: 4px; }
+    .subtitle { color: #888; margin-bottom: 30px; }
+    .card {
+      background: #1a2030;
+      border: 1px solid #2a3245;
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    label {
+      display: block;
+      margin: 12px 0 4px;
+      color: #a0a0a0;
+      font-size: 14px;
+    }
+    input {
+      width: 100%;
+      padding: 10px;
+      background: #0f1419;
+      border: 1px solid #2a3245;
+      border-radius: 6px;
+      color: #e6e6e6;
+      font-family: inherit;
+      box-sizing: border-box;
+    }
+    button {
+      background: #4ade80;
+      color: #0f1419;
+      border: none;
+      padding: 12px 20px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: 600;
+      margin-top: 12px;
+      width: 100%;
+    }
+    button:disabled {
+      background: #2a3245;
+      color: #666;
+      cursor: not-allowed;
+    }
+    button.secondary {
+      background: #2a3245;
+      color: #e6e6e6;
+    }
+    .status {
+      padding: 12px;
+      border-radius: 6px;
+      margin-top: 12px;
+      font-size: 14px;
+      word-break: break-all;
+    }
+    .status.success { background: #14352d; color: #4ade80; }
+    .status.error { background: #3a1a1a; color: #ef4444; }
+    .status.info { background: #1a2540; color: #60a5fa; }
+    .info-row { display: flex; justify-content: space-between; margin: 6px 0; font-size: 14px; }
+    .info-label { color: #888; }
+    .info-value { color: #e6e6e6; font-family: monospace; }
+    a { color: #60a5fa; }
+  </style>
+</head>
+<body>
+
+  <h1>PayInvoice</h1>
+  <p class="subtitle">Send USDC payments on Arc Testnet</p>
+
+  <!-- ============================================================ -->
+  <!-- CARD 1: Wallet connection - shows your address and balance   -->
+  <!-- ============================================================ -->
+  <div class="card">
+    <button id="connectBtn">Connect Wallet</button>
+    <div id="walletInfo" style="display:none;">
+      <div class="info-row">
+        <span class="info-label">Address</span>
+        <span class="info-value" id="addr"></span>
+      </div>
+      <div class="info-row">
+        <span class="info-label">USDC Balance</span>
+        <span class="info-value" id="bal">-</span>
+      </div>
+      <div class="info-row">
+        <span class="info-label">Network</span>
+        <span class="info-value" id="net">-</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============================================================ -->
+  <!-- CARD 2: Payment form - the actual invoice payment            -->
+  <!-- ============================================================ -->
+  <div class="card">
+    <label for="recipient">Recipient address</label>
+    <input id="recipient" type="text" placeholder="0x..." />
+
+    <label for="amount">Amount in USDC (e.g. 1.50)</label>
+    <input id="amount" type="text" placeholder="1.00" />
+
+    <label for="memo">Memo (e.g. INV-001)</label>
+    <input id="memo" type="text" placeholder="INV-001" />
+
+    <!--
+      Two buttons because of how ERC-20 works:
+      1. Approve - tell USDC contract "PayInvoice may spend X of mine"
+      2. Pay - call PayInvoice which uses transferFrom to move the USDC
+      You can't combine these in one tx because they're on different contracts.
+    -->
+    <button id="approveBtn" disabled>1. Approve USDC</button>
+    <button id="payBtn" class="secondary" disabled>2. Pay Invoice</button>
+
+    <div id="status"></div>
+  </div>
+
+  <!--
+    Load Viem from a CDN. Viem is the library that talks to Ethereum-like
+    chains. It handles encoding the function calls, sending them through
+    MetaMask, and decoding the responses.
+  -->
+  <script type="module">
+    // Import the bits of Viem we need
+    import {
+      createPublicClient,
+      createWalletClient,
+      custom,
+      http,
+      parseUnits,
+      formatUnits,
+      defineChain
+    } from 'https://esm.sh/viem@2.21.0';
+
+    // ===========================================================
+    // CONFIG - the addresses and chain info our app needs
+    // ===========================================================
+
+    // Your deployed PayInvoice contract
+    const PAY_INVOICE_ADDRESS = '0x3E2805F4770c97719965d4D1bA937ED06A1DBdB9';
+
+    // USDC ERC-20 contract on Arc Testnet
+    const USDC_ADDRESS = '0x3600000000000000000000000000000000000000';
+
+    // Arc Testnet chain definition - this tells Viem and MetaMask
+    // how to talk to Arc
+    const arcTestnet = defineChain({
+      id: 5042002,
+      name: 'Arc Testnet',
+      nativeCurrency: { name: 'USDC', symbol: 'USDC', decimals: 18 },
+      rpcUrls: { default: { http: ['https://rpc.testnet.arc.network'] } },
+      blockExplorers: { default: { name: 'ArcScan', url: 'https://testnet.arcscan.app' } },
+    });
+
+    // ===========================================================
+    // ABIs - these tell our code what functions exist on each contract
+    // and what arguments they take. Think of it as a TypeScript interface
+    // for a smart contract.
+    // ===========================================================
+
+    // We only need the 3 USDC functions our app actually uses
+    const USDC_ABI = [
+      {
+        name: 'balanceOf',
+        type: 'function',
+        stateMutability: 'view',
+        inputs: [{ name: 'account', type: 'address' }],
+        outputs: [{ type: 'uint256' }]
+      },
+      {
+        name: 'approve',
+        type: 'function',
+        stateMutability: 'nonpayable',
+        inputs: [
+          { name: 'spender', type: 'address' },
+          { name: 'amount', type: 'uint256' }
+        ],
+        outputs: [{ type: 'bool' }]
+      },
+      {
+        name: 'allowance',
+        type: 'function',
+        stateMutability: 'view',
+        inputs: [
+          { name: 'owner', type: 'address' },
+          { name: 'spender', type: 'address' }
+        ],
+        outputs: [{ type: 'uint256' }]
+      }
+    ];
+
+    // Just the pay() function from our PayInvoice contract
+    const PAY_INVOICE_ABI = [
+      {
+        name: 'pay',
+        type: 'function',
+        stateMutability: 'nonpayable',
+        inputs: [
+          { name: 'recipient', type: 'address' },
+          { name: 'amount', type: 'uint256' },
+          { name: 'memo', type: 'string' }
+        ],
+        outputs: []
+      }
+    ];
+
+    // ===========================================================
+    // STATE - variables that change as the user interacts
+    // ===========================================================
+
+    let userAddress = null;       // set after wallet connects
+    let walletClient = null;      // Viem client for signing transactions
+    let publicClient = null;      // Viem client for reading data (no signing)
+
+    // ===========================================================
+    // HELPERS - shortcuts to grab elements and show messages
+    // ===========================================================
+
+    const $ = (id) => document.getElementById(id);
+
+    function showStatus(msg, type = 'info') {
+      $('status').innerHTML = `<div class="status ${type}">${msg}</div>`;
+    }
+
+    // ===========================================================
+    // WALLET CONNECTION
+    // ===========================================================
+
+    async function connect() {
+      // window.ethereum is injected by MetaMask. If it's missing,
+      // MetaMask isn't installed.
+      if (!window.ethereum) {
+        showStatus('MetaMask not detected. Install it from metamask.io', 'error');
+        return;
+      }
+
+      try {
+        // Ask MetaMask to make sure Arc Testnet is added and active.
+        // If the user is on Ethereum mainnet, this prompts them to switch.
+       // Check what chain MetaMask is on. We need 5042002 (0x4cef52).
+        const currentChainHex = await window.ethereum.request({ method: 'eth_chainId' });
+        const currentChainId = parseInt(currentChainHex, 16);
+
+        if (currentChainId !== 5042002) {
+          // Try to switch. If MetaMask has Arc under any name, this works.
+          try {
+            await window.ethereum.request({
+              method: 'wallet_switchEthereumChain',
+              params: [{ chainId: '0x4cef52' }] // 5042002 in hex
+            });
+          } catch (err) {
+            throw new Error(
+              'Please manually switch MetaMask to "Arc Network Testnet" (chain ID 5042002) and try again.'
+            );
+          }
+        }
+
+        // Ask MetaMask to share which address the user wants to use.
+        // This is the famous "Connect" popup.
+        const accounts = await window.ethereum.request({
+          method: 'eth_requestAccounts'
+        });
+        userAddress = accounts[0];
+
+        // Create Viem clients now that we know who the user is.
+        // - publicClient reads from the chain (free, no signature needed)
+        // - walletClient signs transactions (uses MetaMask)
+        publicClient = createPublicClient({
+          chain: arcTestnet,
+          transport: http()
+        });
+        walletClient = createWalletClient({
+          chain: arcTestnet,
+          transport: custom(window.ethereum)
+        });
+
+        // Update the UI
+        $('connectBtn').style.display = 'none';
+        $('walletInfo').style.display = 'block';
+        $('addr').textContent = userAddress.slice(0, 6) + '...' + userAddress.slice(-4);
+        $('net').textContent = 'Arc Testnet';
+        $('approveBtn').disabled = false;
+        $('payBtn').disabled = false;
+
+        // Fetch and display USDC balance
+        await refreshBalance();
+      } catch (err) {
+        showStatus('Connection failed: ' + err.message, 'error');
+      }
+    }
+
+    // ===========================================================
+    // READ USDC BALANCE
+    // ===========================================================
+
+    async function refreshBalance() {
+      // readContract calls a "view" function on a contract - free, no tx.
+      const raw = await publicClient.readContract({
+        address: USDC_ADDRESS,
+        abi: USDC_ABI,
+        functionName: 'balanceOf',
+        args: [userAddress]
+      });
+      // USDC has 6 decimals - 1000000 raw = 1.00 USDC
+      $('bal').textContent = formatUnits(raw, 6) + ' USDC';
+    }
+
+    // ===========================================================
+    // APPROVE USDC SPENDING
+    // ===========================================================
+
+    async function approveUSDC() {
+      const amountStr = $('amount').value;
+      if (!amountStr) { showStatus('Enter an amount first', 'error'); return; }
+
+      try {
+        // Convert "1.50" to 1500000 (6 decimals).
+        // This is what the contract actually wants.
+        const amount = parseUnits(amountStr, 6);
+
+        showStatus('Approving... check MetaMask popup', 'info');
+
+        // writeContract = build the transaction + ask MetaMask to sign it.
+        // Returns a transaction hash as soon as it's submitted to the network.
+        const hash = await walletClient.writeContract({
+          address: USDC_ADDRESS,
+          abi: USDC_ABI,
+          functionName: 'approve',
+          args: [PAY_INVOICE_ADDRESS, amount],
+          account: userAddress
+        });
+
+        showStatus(`Approve sent: ${hash.slice(0,10)}... waiting for confirmation`, 'info');
+
+        // Wait for the transaction to actually mine into a block.
+        await publicClient.waitForTransactionReceipt({ hash });
+
+        showStatus(
+          `Approved! <a href="https://testnet.arcscan.app/tx/${hash}" target="_blank">View tx</a>`,
+          'success'
+        );
+      } catch (err) {
+        showStatus('Approve failed: ' + (err.shortMessage || err.message), 'error');
+      }
+    }
+
+    // ===========================================================
+    // CALL pay() ON YOUR CONTRACT
+    // ===========================================================
+
+    async function payInvoice() {
+      const recipient = $('recipient').value;
+      const amountStr = $('amount').value;
+      const memo = $('memo').value;
+
+      if (!recipient || !amountStr || !memo) {
+        showStatus('Fill all three fields', 'error'); return;
+      }
+
+      try {
+        const amount = parseUnits(amountStr, 6);
+
+        // Quick sanity check - do we have enough allowance?
+        // This isn't strictly necessary but gives a better error message.
+        const allowance = await publicClient.readContract({
+          address: USDC_ADDRESS,
+          abi: USDC_ABI,
+          functionName: 'allowance',
+          args: [userAddress, PAY_INVOICE_ADDRESS]
+        });
+        if (allowance < amount) {
+          showStatus('Approve USDC first (click button 1)', 'error');
+          return;
+        }
+
+        showStatus('Sending payment... check MetaMask popup', 'info');
+
+        const hash = await walletClient.writeContract({
+          address: PAY_INVOICE_ADDRESS,
+          abi: PAY_INVOICE_ABI,
+          functionName: 'pay',
+          args: [recipient, amount, memo],
+          account: userAddress
+        });
+
+        showStatus(`Payment sent: ${hash.slice(0,10)}... waiting`, 'info');
+
+        const receipt = await publicClient.waitForTransactionReceipt({ hash });
+
+        showStatus(
+          `Payment confirmed in block ${receipt.blockNumber}! ` +
+          `<a href="https://testnet.arcscan.app/tx/${hash}" target="_blank">View tx</a>`,
+          'success'
+        );
+
+        // Update balance after the payment
+        await refreshBalance();
+      } catch (err) {
+        showStatus('Payment failed: ' + (err.shortMessage || err.message), 'error');
+      }
+    }
+
+    // ===========================================================
+    // WIRE UP THE BUTTONS
+    // ===========================================================
+
+    $('connectBtn').addEventListener('click', connect);
+    $('approveBtn').addEventListener('click', approveUSDC);
+    $('payBtn').addEventListener('click', payInvoice);
+  </script>
+</body>
+</html>
